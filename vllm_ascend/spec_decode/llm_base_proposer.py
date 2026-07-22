@@ -986,6 +986,26 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         )
         return next_token + bias
 
+    def _remap_dflash_draft_to_target(
+        self,
+        draft_token_ids: torch.Tensor,
+        logits: torch.Tensor,
+    ) -> torch.Tensor:
+        """Map reduced DFlash vocabulary ids into the target vocabulary."""
+        draft_to_target = getattr(self.model, "draft_id_to_target_id", None)
+        if not (
+            self.method == "dflash"
+            and draft_to_target is not None
+            and logits.shape[-1] == draft_to_target.shape[0]
+        ):
+            return draft_token_ids
+        bias = torch.index_select(
+            draft_to_target,
+            dim=0,
+            index=draft_token_ids.view(-1),
+        ).view(draft_token_ids.shape)
+        return draft_token_ids + bias
+
     def _run_merged_draft(
         self,
         num_input_tokens,
@@ -1084,13 +1104,17 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                     if lmhead_tp_enable() and num_indices < logits.shape[0]:
                         logits = logits[:num_indices]
                         token_indices_to_sample = token_indices_to_sample[:num_indices]
-                    draft_token_ids = logits.argmax(dim=-1)
+                    draft_token_ids = self._remap_dflash_draft_to_target(
+                        logits.argmax(dim=-1), logits
+                    )
             else:
                 logits = self.model.compute_logits(sample_hidden_states)
                 if lmhead_tp_enable() and num_indices < logits.shape[0]:
                     logits = logits[:num_indices]
                     token_indices_to_sample = token_indices_to_sample[:num_indices]
-                draft_token_ids = logits.argmax(dim=-1)
+                draft_token_ids = self._remap_dflash_draft_to_target(
+                    logits.argmax(dim=-1), logits
+                )
 
         # Early exit if there is only one draft token to be generated.
         if self.num_speculative_tokens == 1 or self.parallel_drafting:
@@ -1237,13 +1261,17 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                         if lmhead_tp_enable() and num_indices < logits.shape[0]:
                             logits = logits[:num_indices]
                             token_indices_to_sample = token_indices_to_sample[:num_indices]
-                        draft_token_ids = logits.argmax(dim=-1)
+                        draft_token_ids = self._remap_dflash_draft_to_target(
+                            logits.argmax(dim=-1), logits
+                        )
                 else:
                     logits = self.model.compute_logits(sample_hidden_states)
                     if lmhead_tp_enable() and num_indices < logits.shape[0]:
                         logits = logits[:num_indices]
                         token_indices_to_sample = token_indices_to_sample[:num_indices]
-                    draft_token_ids = logits.argmax(dim=-1)
+                    draft_token_ids = self._remap_dflash_draft_to_target(
+                        logits.argmax(dim=-1), logits
+                    )
 
             # TODO(wenlong): get more than one token for tree attention
             hidden_states = hidden_states[:batch_size]

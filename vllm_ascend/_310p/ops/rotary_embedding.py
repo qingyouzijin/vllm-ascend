@@ -118,6 +118,57 @@ def set_mrope_apply_rotary_slices(
     _mrope_sin_slice[:, :num_tokens].copy_(sin_view)
 
 
+_draft_cos: torch.Tensor | None = None
+_draft_sin: torch.Tensor | None = None
+_draft_rope_dim: int | None = None
+
+
+def _build_draft_cos_sin_slice(
+    cos_sin_cache: torch.Tensor, positions: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build persistent draft-local cos/sin slices from its own cache."""
+    global _draft_cos, _draft_sin, _draft_rope_dim
+    num_tokens = positions.size(0)
+    rope_dim = cos_sin_cache.shape[-1]
+    if (
+        _draft_cos is None
+        or _draft_rope_dim != rope_dim
+        or _draft_cos.shape[1] < num_tokens
+        or _draft_cos.device != cos_sin_cache.device
+        or _draft_cos.dtype != cos_sin_cache.dtype
+    ):
+        capacity = max(
+            num_tokens,
+            0 if _draft_cos is None else _draft_cos.shape[1],
+        )
+        _draft_cos = torch.ones(
+            1,
+            capacity,
+            1,
+            rope_dim,
+            dtype=cos_sin_cache.dtype,
+            device=cos_sin_cache.device,
+        )
+        _draft_sin = torch.zeros(
+            1,
+            capacity,
+            1,
+            rope_dim,
+            dtype=cos_sin_cache.dtype,
+            device=cos_sin_cache.device,
+        )
+        _draft_rope_dim = rope_dim
+
+    selected = (
+        cos_sin_cache.index_select(0, positions)
+        .view(num_tokens, 2, -1)
+        .repeat(1, 1, 2)
+    )
+    _draft_cos[:, :num_tokens] = selected.chunk(2, dim=-2)[0]
+    _draft_sin[:, :num_tokens] = selected.chunk(2, dim=-2)[1]
+    return _draft_cos[:, :num_tokens], _draft_sin[:, :num_tokens]
+
+
 def _rope_forward_oot(
     self,
     positions: torch.Tensor,
@@ -131,7 +182,10 @@ def _rope_forward_oot(
         self.cos_sin_cache = self.cos_sin_cache.to(query.device)
     if self.cos_sin_cache.dtype != query.dtype:
         self.cos_sin_cache = self.cos_sin_cache.to(query.dtype)
-    cos, sin = get_cos_and_sin_slice()
+    if getattr(self, "_is_drafting_update_enabled", False):
+        cos, sin = _build_draft_cos_sin_slice(self.cos_sin_cache, positions)
+    else:
+        cos, sin = get_cos_and_sin_slice()
     if offsets is not None:
         raise NotImplementedError("Batched rotary embedding is currently not supported on NPU.")
     rotary_mode = "half" if is_neox_style else "interleave"
@@ -248,6 +302,12 @@ def prepare_mrope_cos_sin_slices_from_runner(runner: Any, positions: torch.Tenso
 
 
 class AscendRotaryEmbedding310(AscendRotaryEmbedding):
+    _is_drafting_update_enabled: bool = False
+
+    @classmethod
+    def set_rope_position_flag_310p(cls, state: bool):
+        cls._is_drafting_update_enabled = state
+
     def forward_oot(
         self,
         positions: torch.Tensor,
