@@ -444,6 +444,29 @@ class NPUPlatform(Platform):
             "pipeline_parallel_size=1 and may combine data parallelism with MTP."
         )
 
+    @staticmethod
+    def _disable_unsupported_310p_async_dflash(vllm_config: VllmConfig) -> None:
+        speculative_config = getattr(vllm_config, "speculative_config", None)
+        scheduler_config = getattr(vllm_config, "scheduler_config", None)
+        if (
+            not is_310p()
+            or speculative_config is None
+            or getattr(speculative_config, "method", None) != "dflash"
+            or scheduler_config is None
+            or not getattr(scheduler_config, "async_scheduling", False)
+        ):
+            return
+
+        # 310P builds positions and KV slot mappings on the CPU. In async
+        # DFlash decoding, the CPU token count remains optimistic until the
+        # previous draft acceptance result is applied on device. Rejected
+        # draft tokens would therefore shift every following decode position.
+        logger.warning(
+            "Asynchronous scheduling is not supported for DFlash on 310P; "
+            "disabling it to keep decode positions aligned after rejection."
+        )
+        scheduler_config.async_scheduling = False
+
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         from vllm_ascend.quantization.utils import maybe_auto_detect_quantization
@@ -466,6 +489,7 @@ class NPUPlatform(Platform):
         cls._validate_draft_decode_context_parallel_config(vllm_config)
         cls._validate_parallel_config(vllm_config)
         cls._validate_pd_pp_mtp_config(vllm_config)
+        cls._disable_unsupported_310p_async_dflash(vllm_config)
 
         # initialize ascend config from vllm additional_config
         cls._fix_incompatible_config(vllm_config)
