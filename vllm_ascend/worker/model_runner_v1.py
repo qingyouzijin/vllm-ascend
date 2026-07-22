@@ -607,6 +607,14 @@ class NPUModelRunner(GPUModelRunner):
                 elif self.speculative_config.method == "extract_hidden_states":
                     assert isinstance(self.drafter, AscendExtractHiddenStatesProposer)
                     self.use_aux_hidden_state_outputs = True
+                elif self.speculative_config.method == "dflash":
+                    # DFlash is trained on the target model's auxiliary
+                    # (intermediate-layer) hidden states, exactly like dspark and
+                    # eagle3. This must be set here (not under the version-guarded
+                    # dspark branch in __init__) so it takes effect on every vLLM
+                    # version; otherwise the target returns its FINAL hidden state
+                    # and the draft gets wrong context features (acceptance ~0).
+                    self.use_aux_hidden_state_outputs = True
                 self.rejection_sampler = AscendRejectionSampler(self.sampler)
         self.discard_request_indices = self._make_buffer(self.max_num_reqs, dtype=torch.int64)
         self.num_discarded_requests = 0
@@ -3648,6 +3656,28 @@ class NPUModelRunner(GPUModelRunner):
 
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
+
+    def _get_eagle3_aux_layers_from_config(self) -> tuple[int, ...] | None:
+        if not (
+            self.speculative_config
+            and self.speculative_config.draft_model_config
+        ):
+            return None
+        hf_config = self.speculative_config.draft_model_config.hf_config
+        candidate_ids = getattr(hf_config, "target_layer_ids", None)
+        if not candidate_ids:
+            for config_name in ("dflash_config", "eagle_config"):
+                nested_config = getattr(hf_config, config_name, None)
+                if (
+                    isinstance(nested_config, dict)
+                    and nested_config.get("target_layer_ids")
+                ):
+                    candidate_ids = nested_config["target_layer_ids"]
+                    break
+        if candidate_ids and isinstance(candidate_ids, (list, tuple)):
+            offset = 1 if self.speculative_config.method == "dflash" else 0
+            return tuple(int(layer_id) + offset for layer_id in candidate_ids)
+        return super()._get_eagle3_aux_layers_from_config()
 
     def _start_dump_data(self) -> None:
         if self.debugger is None or self._debugger_started:

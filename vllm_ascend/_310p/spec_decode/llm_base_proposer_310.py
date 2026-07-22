@@ -20,11 +20,42 @@ import torch
 from vllm.v1.worker.gpu_input_batch import InputBatch
 from vllm.v1.worker.gpu_model_runner import CachedRequestState
 
+from vllm_ascend._310p.ops.rotary_embedding import AscendRotaryEmbedding310
 from vllm_ascend.spec_decode.llm_base_proposer import AscendSpecDecodeBaseProposer
+
+_original_run_merged_draft = AscendSpecDecodeBaseProposer._run_merged_draft
 
 
 class AscendSpecDecodeBaseProposer310(AscendSpecDecodeBaseProposer):
     """310P proposer base: guard empty discard indices before NPU index_fill_."""
+
+    def _run_merged_draft(
+        self,
+        num_input_tokens,
+        batch_size,
+        token_indices_to_sample,
+        target_positions,
+        inputs_embeds,
+        multi_steps_attn_metadata,
+        num_tokens,
+        is_prefill=None,
+    ) -> torch.Tensor:
+        prev_flag = AscendRotaryEmbedding310._is_drafting_update_enabled
+        AscendRotaryEmbedding310.set_rope_position_flag_310p(True)
+        try:
+            return _original_run_merged_draft(
+                self,
+                num_input_tokens,
+                batch_size,
+                token_indices_to_sample,
+                target_positions,
+                inputs_embeds,
+                multi_steps_attn_metadata,
+                num_tokens,
+                is_prefill,
+            )
+        finally:
+            AscendRotaryEmbedding310.set_rope_position_flag_310p(prev_flag)
 
     def prepare_next_token_ids_padded(
         self,
