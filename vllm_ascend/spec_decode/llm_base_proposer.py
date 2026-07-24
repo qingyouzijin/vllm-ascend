@@ -51,6 +51,7 @@ from vllm_ascend.compilation.acl_graph import ACLGraphWrapper, update_full_graph
 from vllm_ascend.distributed.parallel_state import get_lmhead_tp_group
 from vllm_ascend.ops.triton.spec_decode.utils import prepare_inputs_padded_kernel
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+from vllm_ascend.spec_decode.dflash_debug import trace_dflash_tensors
 from vllm_ascend.utils import enable_sp, lmhead_tp_enable, shared_expert_dp_enabled, vllm_version_is
 
 if vllm_version_is("0.22.1"):
@@ -832,10 +833,16 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
             used_update_positions = self.mrope_positions[:, token_indices_to_sample]
         else:
             used_update_positions = self.positions[token_indices_to_sample]
-        per_layer_attn_metadata = dict()
-        # The first step of speculative.
-        for layer_name in self.attn_layer_names:
-            per_layer_attn_metadata[layer_name] = attn_metadata
+        # The first step of speculative. Most drafters share one metadata
+        # object. 310P DFlash overrides this hook because hybrid draft layers
+        # can use different physical KV-cache block sizes and therefore require
+        # different slot mappings.
+        per_layer_attn_metadata = self._build_first_pass_per_layer_attn_metadata(
+            builder,
+            common_attn_metadata,
+            attn_metadata,
+            extra_attn_metadata_args,
+        )
         multi_steps_attn_metadata = [per_layer_attn_metadata]
 
         # Copy the old attn_metadata and update
@@ -975,16 +982,44 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                 self._update_full_graph_params_if_needed(forward_context, num_input_tokens, multi_steps_attn_metadata)
         return draft_token_ids
 
+    def _build_first_pass_per_layer_attn_metadata(
+        self,
+        builder,
+        common_attn_metadata: CommonAttentionMetadata,
+        attn_metadata,
+        extra_attn_metadata_args: dict,
+    ) -> dict[str, Any]:
+        """Allow platform/model proposers to specialize first-pass metadata."""
+        return {layer_name: attn_metadata for layer_name in self.attn_layer_names}
+
     def compute_draft_token_ids(self, hidden_states: torch.Tensor):
         logits = self.model.logits_processor(self.model.lm_head, hidden_states)
-        if not hasattr(self.model, "draft_id_to_target_id") or self.model.draft_id_to_target_id is None:
-            return greedy_sample(logits)
-        logits = logits.contiguous()
-        next_token = greedy_sample(logits)
-        bias = torch.index_select(self.model.draft_id_to_target_id, dim=0, index=next_token.view(-1)).view(
-            next_token.shape
-        )
-        return next_token + bias
+        draft_to_target = getattr(self.model, "draft_id_to_target_id", None)
+        if draft_to_target is None:
+            next_token = greedy_sample(logits)
+            mapped_token = next_token
+            bias = None
+        else:
+            logits = logits.contiguous()
+            next_token = greedy_sample(logits)
+            bias = torch.index_select(
+                draft_to_target,
+                dim=0,
+                index=next_token.view(-1),
+            ).view(next_token.shape)
+            mapped_token = next_token + bias
+        if self.method == "dflash":
+            trace_dflash_tensors(
+                self,
+                "draft.logits",
+                message=f"reduced_vocab={draft_to_target is not None}",
+                hidden_states=hidden_states,
+                logits=logits,
+                draft_local_token_ids=next_token,
+                draft_to_target_bias=bias,
+                draft_target_token_ids=mapped_token,
+            )
+        return mapped_token
 
     def _remap_dflash_draft_to_target(
         self,
@@ -994,9 +1029,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         """Map reduced DFlash vocabulary ids into the target vocabulary."""
         draft_to_target = getattr(self.model, "draft_id_to_target_id", None)
         if not (
-            self.method == "dflash"
-            and draft_to_target is not None
-            and logits.shape[-1] == draft_to_target.shape[0]
+            self.method == "dflash" and draft_to_target is not None and logits.shape[-1] == draft_to_target.shape[0]
         ):
             return draft_token_ids
         bias = torch.index_select(
@@ -1104,20 +1137,38 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                     if lmhead_tp_enable() and num_indices < logits.shape[0]:
                         logits = logits[:num_indices]
                         token_indices_to_sample = token_indices_to_sample[:num_indices]
-                    draft_token_ids = self._remap_dflash_draft_to_target(
-                        logits.argmax(dim=-1), logits
-                    )
+                    draft_token_ids = self._remap_dflash_draft_to_target(logits.argmax(dim=-1), logits)
             else:
                 logits = self.model.compute_logits(sample_hidden_states)
                 if lmhead_tp_enable() and num_indices < logits.shape[0]:
                     logits = logits[:num_indices]
                     token_indices_to_sample = token_indices_to_sample[:num_indices]
-                draft_token_ids = self._remap_dflash_draft_to_target(
-                    logits.argmax(dim=-1), logits
-                )
+                draft_token_ids = self._remap_dflash_draft_to_target(logits.argmax(dim=-1), logits)
+
+        if self.method == "dflash" and "logits" in locals():
+            trace_dflash_tensors(
+                self,
+                "draft.full_logits",
+                message="non-reduce-sample logits path",
+                logits=logits,
+                draft_token_ids=draft_token_ids,
+            )
 
         # Early exit if there is only one draft token to be generated.
         if self.num_speculative_tokens == 1 or self.parallel_drafting:
+            if self.method == "dflash":
+                trace_dflash_tensors(
+                    self,
+                    "draft.output",
+                    message=(
+                        f"batch={batch_size} spec={self.num_speculative_tokens} parallel={self.parallel_drafting}"
+                    ),
+                    model_input_ids=model_input_ids,
+                    model_positions=model_positions,
+                    sample_hidden_states=sample_hidden_states,
+                    token_indices_to_sample=token_indices_to_sample,
+                    draft_token_ids=draft_token_ids,
+                )
             # [batch_size, 1]
             return draft_token_ids.view(-1, self.num_speculative_tokens)
 
@@ -1261,17 +1312,13 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                         if lmhead_tp_enable() and num_indices < logits.shape[0]:
                             logits = logits[:num_indices]
                             token_indices_to_sample = token_indices_to_sample[:num_indices]
-                        draft_token_ids = self._remap_dflash_draft_to_target(
-                            logits.argmax(dim=-1), logits
-                        )
+                        draft_token_ids = self._remap_dflash_draft_to_target(logits.argmax(dim=-1), logits)
                 else:
                     logits = self.model.compute_logits(sample_hidden_states)
                     if lmhead_tp_enable() and num_indices < logits.shape[0]:
                         logits = logits[:num_indices]
                         token_indices_to_sample = token_indices_to_sample[:num_indices]
-                    draft_token_ids = self._remap_dflash_draft_to_target(
-                        logits.argmax(dim=-1), logits
-                    )
+                    draft_token_ids = self._remap_dflash_draft_to_target(logits.argmax(dim=-1), logits)
 
             # TODO(wenlong): get more than one token for tree attention
             hidden_states = hidden_states[:batch_size]

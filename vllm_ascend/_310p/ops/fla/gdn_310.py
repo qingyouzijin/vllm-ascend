@@ -30,6 +30,7 @@ from vllm_ascend._310p.ops.fla.fused_gdn_gating import fused_gdn_gating_pytorch
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector
 from vllm_ascend.compilation.acl_graph import get_draft_graph_params, get_graph_params
+from vllm_ascend.spec_decode.dflash_debug import trace_dflash_tensors
 from vllm_ascend.utils import enable_sp, weak_ref_tensors
 
 _CONV1D_310_OP_BACKEND = "310"
@@ -269,6 +270,27 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
             b = b[:num_actual_tokens]
             a = a[:num_actual_tokens]
 
+        trace_dflash_tensors(
+            self,
+            "target_gdn.input",
+            message=(
+                f"layer={self.prefix} actual_tokens={num_actual_tokens} "
+                f"prefills={attn_metadata.num_prefills} "
+                f"decodes={attn_metadata.num_decodes} "
+                f"spec_decodes={attn_metadata.num_spec_decodes}"
+            ),
+            mixed_qkv=mixed_qkv,
+            gate_b=b,
+            gate_a=a,
+            spec_query_start_loc=spec_query_start_loc,
+            non_spec_query_start_loc=non_spec_query_start_loc,
+            spec_token_indices=spec_token_indx,
+            non_spec_token_indices=non_spec_token_indx,
+            spec_state_indices=spec_state_indices_tensor,
+            num_accepted_tokens=num_accepted_tokens,
+            ssm_state=ssm_state,
+        )
+
         # 1. Convolution sequence transformation
         conv_weights = self.conv1d.weight.view(self.conv1d.weight.size(0), self.conv1d.weight.size(2)).transpose(0, 1)
         if spec_sequence_masks is not None:
@@ -375,6 +397,17 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
         query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(mixed_qkv_non_spec)
 
         g, beta = fused_gdn_gating_pytorch(self.A_log, a, b, self.dt_bias)
+        trace_dflash_tensors(
+            self,
+            "target_gdn.pre_recurrent",
+            message=f"layer={self.prefix}",
+            mixed_qkv_spec=mixed_qkv_spec,
+            query_spec=query_spec,
+            key_spec=key_spec,
+            value_spec=value_spec,
+            recurrent_g=g,
+            recurrent_beta=beta,
+        )
         if attn_metadata.num_prefills > 0 or spec_sequence_masks is not None:
             if spec_sequence_masks is not None:
                 if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
@@ -461,6 +494,13 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
                 ssm_state_indices=non_spec_state_indices_tensor,
                 use_qk_l2norm_in_kernel=True,
             )
+        trace_dflash_tensors(
+            self,
+            "target_gdn.recurrent_output",
+            message=f"layer={self.prefix}",
+            core_attn_out_spec=locals().get("core_attn_out_spec"),
+            core_attn_out_non_spec=locals().get("core_attn_out_non_spec"),
+        )
         # 3. Merge core attention output
         if spec_sequence_masks is not None and core_attn_out_non_spec is not None:
             _merge_spec_and_non_spec_outputs_310(
@@ -481,6 +521,13 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
                 core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
             else:
                 core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)[:num_actual_tokens]
+        trace_dflash_tensors(
+            self,
+            "target_gdn.output",
+            message=f"layer={self.prefix} actual_tokens={num_actual_tokens}",
+            core_attn_out=core_attn_out[:num_actual_tokens],
+            ssm_state=ssm_state,
+        )
         maybe_save_kv_layer_to_connector("", [])
 
 

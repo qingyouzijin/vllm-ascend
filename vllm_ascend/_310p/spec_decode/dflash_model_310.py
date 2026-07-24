@@ -33,6 +33,7 @@ from vllm.logger import logger
 from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
 
 from vllm_ascend._310p.ops.rotary_embedding import AscendRotaryEmbedding310
+from vllm_ascend.spec_decode.dflash_debug import trace_dflash_tensors
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -58,6 +59,17 @@ def precompute_and_store_context_kv_310(
     all_k = all_kv[0]  # [L, num_ctx, nkv, hd]
     all_v = all_kv[1]  # [L, num_ctx, nkv, hd]
 
+    trace_dflash_tensors(
+        self,
+        "context_kv.projection",
+        message=f"layers={L} num_ctx={num_ctx} kv={kv} nkv={nkv} head_dim={hd}",
+        context_states=context_states,
+        context_positions=context_positions,
+        context_slot_mapping=context_slot_mapping,
+        normed_context_states=normed_context_states,
+        fused_kv=all_kv_flat,
+    )
+
     # --- Per-layer RMSNorm K + RoPE (310P-safe) ---
     # Generic path fuses RoPE over [L * num_ctx, kv], which exceeds the 310P
     # cos/sin capacity buffer and never refreshes cos/sin without the drafting
@@ -82,6 +94,15 @@ def precompute_and_store_context_kv_310(
             tmpv = k_normed.clone()
             k_roped, _ = self.layers[i].self_attn.rotary_emb(context_positions, k_normed, tmpv)
             all_k_normed[i] = k_roped.reshape(num_ctx, nkv, hd)
+            if i == 0 or i == L - 1:
+                trace_dflash_tensors(
+                    self,
+                    f"context_kv.layer_{i}",
+                    message=f"layer={i} num_ctx={num_ctx}",
+                    key_before_norm=all_k[i],
+                    key_after_rope=all_k_normed[i],
+                    value=all_v[i],
+                )
     finally:
         AscendRotaryEmbedding310.set_rope_position_flag_310p(prev_flag)
 
@@ -103,6 +124,16 @@ def precompute_and_store_context_kv_310(
             kv_cache,
             slot_mapping,
         )
+        if i == 0 or i == L - 1:
+            trace_dflash_tensors(
+                self,
+                f"context_kv.cache_write_{i}",
+                message=f"layer={i} cache_type={type(kv_cache).__name__}",
+                slot_mapping=slot_mapping,
+                key_written=all_k_normed[i],
+                value_written=all_v[i],
+                kv_cache=kv_cache,
+            )
 
 
 def patch_dflash_read_mask_embedding_310() -> None:
@@ -115,9 +146,7 @@ def patch_dflash_read_mask_embedding_310() -> None:
     reader, or a swallowed exception (which would mean a recoverable load error
     is silently downgrading quality).
     """
-    if vllm_version_is("0.24.0") or not hasattr(
-        DFlashQwen3ForCausalLM, "_read_mask_embedding"
-    ):
+    if vllm_version_is("0.24.0") or not hasattr(DFlashQwen3ForCausalLM, "_read_mask_embedding"):
         return
 
     _orig_read_mask_embedding = DFlashQwen3ForCausalLM._read_mask_embedding
@@ -149,8 +178,7 @@ def patch_dflash_read_mask_embedding_310() -> None:
             else:
                 shape = tuple(result.shape) if hasattr(result, "shape") else None
                 logger.info(
-                    "[dflash/mask_emb] _read_mask_embedding loaded a dedicated mask "
-                    "embedding: shape=%s dtype=%s",
+                    "[dflash/mask_emb] _read_mask_embedding loaded a dedicated mask embedding: shape=%s dtype=%s",
                     shape,
                     getattr(result, "dtype", None),
                 )

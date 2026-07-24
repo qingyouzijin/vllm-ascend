@@ -46,6 +46,12 @@ AscendSpecDecodeBaseProposer._run_merged_draft = (  # type: ignore[method-assign
 AscendDflashProposer.set_inputs_first_pass = (  # type: ignore[method-assign]
     AscendDflashProposer310.set_inputs_first_pass
 )
+AscendDflashProposer.build_model_inputs_first_pass = (  # type: ignore[method-assign]
+    AscendDflashProposer310.build_model_inputs_first_pass
+)
+AscendDflashProposer._build_first_pass_per_layer_attn_metadata = (  # type: ignore[method-assign]
+    AscendDflashProposer310._build_first_pass_per_layer_attn_metadata
+)
 
 # The profiling path invokes the drafter directly; enable draft-local RoPE.
 AscendDflashProposer.dummy_run = wrap_dummy_run_with_draft_flag(  # type: ignore[method-assign]
