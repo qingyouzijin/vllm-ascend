@@ -51,7 +51,6 @@ from vllm_ascend.compilation.acl_graph import ACLGraphWrapper, update_full_graph
 from vllm_ascend.distributed.parallel_state import get_lmhead_tp_group
 from vllm_ascend.ops.triton.spec_decode.utils import prepare_inputs_padded_kernel
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
-from vllm_ascend.spec_decode.dflash_debug import trace_dflash_tensors
 from vllm_ascend.utils import enable_sp, lmhead_tp_enable, shared_expert_dp_enabled, vllm_version_is
 
 if vllm_version_is("0.22.1"):
@@ -1008,17 +1007,6 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                 index=next_token.view(-1),
             ).view(next_token.shape)
             mapped_token = next_token + bias
-        if self.method == "dflash":
-            trace_dflash_tensors(
-                self,
-                "draft.logits",
-                message=f"reduced_vocab={draft_to_target is not None}",
-                hidden_states=hidden_states,
-                logits=logits,
-                draft_local_token_ids=next_token,
-                draft_to_target_bias=bias,
-                draft_target_token_ids=mapped_token,
-            )
         return mapped_token
 
     def _remap_dflash_draft_to_target(
@@ -1145,30 +1133,8 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                     token_indices_to_sample = token_indices_to_sample[:num_indices]
                 draft_token_ids = self._remap_dflash_draft_to_target(logits.argmax(dim=-1), logits)
 
-        if self.method == "dflash" and "logits" in locals():
-            trace_dflash_tensors(
-                self,
-                "draft.full_logits",
-                message="non-reduce-sample logits path",
-                logits=logits,
-                draft_token_ids=draft_token_ids,
-            )
-
         # Early exit if there is only one draft token to be generated.
         if self.num_speculative_tokens == 1 or self.parallel_drafting:
-            if self.method == "dflash":
-                trace_dflash_tensors(
-                    self,
-                    "draft.output",
-                    message=(
-                        f"batch={batch_size} spec={self.num_speculative_tokens} parallel={self.parallel_drafting}"
-                    ),
-                    model_input_ids=model_input_ids,
-                    model_positions=model_positions,
-                    sample_hidden_states=sample_hidden_states,
-                    token_indices_to_sample=token_indices_to_sample,
-                    draft_token_ids=draft_token_ids,
-                )
             # [batch_size, 1]
             return draft_token_ids.view(-1, self.num_speculative_tokens)
 

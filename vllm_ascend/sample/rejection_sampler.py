@@ -29,8 +29,6 @@ from vllm_ascend.ops.triton.reject_sample import (
 )
 from vllm_ascend.sample.penalties import apply_all_penalties
 from vllm_ascend.sample.sampler import apply_top_k_top_p
-from vllm_ascend.spec_decode.dflash_debug import trace_dflash_tensors
-
 
 class AscendRejectionSampler(RejectionSampler):
     """Ascend-optimized rejection sampler for speculative decoding.
@@ -131,24 +129,6 @@ class AscendRejectionSampler(RejectionSampler):
         bonus_logits_indices = metadata.bonus_logits_indices
         target_logits_indices = metadata.target_logits_indices
 
-        trace_dflash_tensors(
-            self,
-            "verify.input",
-            message=(
-                f"max_spec_len={metadata.max_spec_len} "
-                f"num_draft_tokens={metadata.num_draft_tokens} "
-                f"all_greedy={sampling_metadata.all_greedy} "
-                f"all_random={sampling_metadata.all_random}"
-            ),
-            draft_token_ids=metadata.draft_token_ids,
-            cu_num_draft_tokens=metadata.cu_num_draft_tokens,
-            draft_probs=draft_probs,
-            target_logits_indices=target_logits_indices,
-            bonus_logits_indices=bonus_logits_indices,
-            sampling_temperature=sampling_metadata.temperature,
-            logits=logits,
-        )
-
         # When indexing with a tensor (bonus_logits_indices), PyTorch
         # creates a new tensor with separate storage from the original
         # logits tensor. This means any in-place operations on bonus_logits
@@ -198,17 +178,6 @@ class AscendRejectionSampler(RejectionSampler):
             bonus_token_ids,
             sampling_metadata,
             ori_target_logits=raw_target_logits,
-        )
-
-        trace_dflash_tensors(
-            self,
-            "verify.output",
-            message=(f"max_spec_len={metadata.max_spec_len} all_greedy={sampling_metadata.all_greedy}"),
-            draft_token_ids=metadata.draft_token_ids,
-            raw_target_logits=raw_target_logits,
-            processed_target_logits=target_logits,
-            bonus_token_ids=bonus_token_ids,
-            output_token_ids=output_token_ids,
         )
 
         logprobs_tensors = None

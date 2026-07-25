@@ -29,11 +29,9 @@ provides a 310P-safe version that:
 
 import torch
 import torch.nn.functional as F
-from vllm.logger import logger
 from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
 
 from vllm_ascend._310p.ops.rotary_embedding import AscendRotaryEmbedding310
-from vllm_ascend.spec_decode.dflash_debug import trace_dflash_tensors
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -59,17 +57,6 @@ def precompute_and_store_context_kv_310(
     all_k = all_kv[0]  # [L, num_ctx, nkv, hd]
     all_v = all_kv[1]  # [L, num_ctx, nkv, hd]
 
-    trace_dflash_tensors(
-        self,
-        "context_kv.projection",
-        message=f"layers={L} num_ctx={num_ctx} kv={kv} nkv={nkv} head_dim={hd}",
-        context_states=context_states,
-        context_positions=context_positions,
-        context_slot_mapping=context_slot_mapping,
-        normed_context_states=normed_context_states,
-        fused_kv=all_kv_flat,
-    )
-
     # --- Per-layer RMSNorm K + RoPE (310P-safe) ---
     # Generic path fuses RoPE over [L * num_ctx, kv], which exceeds the 310P
     # cos/sin capacity buffer and never refreshes cos/sin without the drafting
@@ -94,15 +81,6 @@ def precompute_and_store_context_kv_310(
             tmpv = k_normed.clone()
             k_roped, _ = self.layers[i].self_attn.rotary_emb(context_positions, k_normed, tmpv)
             all_k_normed[i] = k_roped.reshape(num_ctx, nkv, hd)
-            if i == 0 or i == L - 1:
-                trace_dflash_tensors(
-                    self,
-                    f"context_kv.layer_{i}",
-                    message=f"layer={i} num_ctx={num_ctx}",
-                    key_before_norm=all_k[i],
-                    key_after_rope=all_k_normed[i],
-                    value=all_v[i],
-                )
     finally:
         AscendRotaryEmbedding310.set_rope_position_flag_310p(prev_flag)
 
@@ -124,27 +102,14 @@ def precompute_and_store_context_kv_310(
             kv_cache,
             slot_mapping,
         )
-        if i == 0 or i == L - 1:
-            trace_dflash_tensors(
-                self,
-                f"context_kv.cache_write_{i}",
-                message=f"layer={i} cache_type={type(kv_cache).__name__}",
-                slot_mapping=slot_mapping,
-                key_written=all_k_normed[i],
-                value_written=all_v[i],
-                kv_cache=kv_cache,
-            )
 
 
 def patch_dflash_read_mask_embedding_310() -> None:
     """Fallback when mask embedding weights are absent (same as generic patch).
 
-    The mask embedding is the learned representation the draft model uses for the
-    parallel-drafting mask positions; losing it degrades draft acceptance. The
-    diagnostic below states definitively (once) whether the checkpoint actually
-    ships one: a real tensor (with shape), a genuine ``None`` from the original
-    reader, or a swallowed exception (which would mean a recoverable load error
-    is silently downgrading quality).
+    The mask embedding is the learned representation the draft model uses for
+    parallel-drafting mask positions. Preserve the original fallback behavior
+    when a checkpoint does not provide it.
     """
     if vllm_version_is("0.24.0") or not hasattr(DFlashQwen3ForCausalLM, "_read_mask_embedding"):
         return
@@ -152,36 +117,9 @@ def patch_dflash_read_mask_embedding_310() -> None:
     _orig_read_mask_embedding = DFlashQwen3ForCausalLM._read_mask_embedding
 
     def _patched_read_mask_embedding(self):
-        already_logged = getattr(self, "_mask_embedding_diag_logged_310", False)
         try:
-            result = _orig_read_mask_embedding(self)
-        except Exception as exc:  # noqa: BLE001
-            import traceback
-
-            logger.warning(
-                "[dflash/mask_emb] _read_mask_embedding raised %s: %s -> falling "
-                "back to None (the trained mask embedding is NOT being used, which "
-                "hurts acceptance). Traceback:\n%s",
-                type(exc).__name__,
-                exc,
-                traceback.format_exc(),
-            )
+            return _orig_read_mask_embedding(self)
+        except Exception:  # noqa: BLE001
             return None
-        if not already_logged:
-            self._mask_embedding_diag_logged_310 = True
-            if result is None:
-                logger.info(
-                    "[dflash/mask_emb] _read_mask_embedding returned None: this "
-                    "checkpoint ships no dedicated mask embedding; the draft uses "
-                    "embed_tokens(parallel_drafting_token_id) as the mask token."
-                )
-            else:
-                shape = tuple(result.shape) if hasattr(result, "shape") else None
-                logger.info(
-                    "[dflash/mask_emb] _read_mask_embedding loaded a dedicated mask embedding: shape=%s dtype=%s",
-                    shape,
-                    getattr(result, "dtype", None),
-                )
-        return result
 
     DFlashQwen3ForCausalLM._read_mask_embedding = _patched_read_mask_embedding  # type: ignore[method-assign]

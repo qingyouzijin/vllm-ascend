@@ -65,7 +65,7 @@
 | `0bacc1f9` | 移植并适配 310P DFlash 主流程和自定义输入展开算子 |
 | `fc6ed2d8` | 修复 CausalConv/GDN 算子正确性并支持 K=15 |
 | `91b92a2e` | 将异步投机解码的位置和 slot 修正保留在 NPU |
-| `5ed7e89d` | 修复混合 KV cache 的逐层 slot mapping，并加入持久诊断日志 |
+| `5ed7e89d` | 修复混合 KV cache 的逐层 slot mapping；原调试快照同时加入诊断日志 |
 
 初始分支已具备 DFlash 的框架、输入展开、上下文 KV 预计算、
 非因果 SplitFuse attention、rejection sampler 和 310P patch 接入；
@@ -252,9 +252,9 @@ vllm_ascend/sample/rejection_sampler.py
 ```
 
 初始适配为 310P 提供 PyTorch rejection sampler 回退路径，避开
-不支持的 Triton 实现。当前版本保留 target/draft token ID 映射，
-并增加 accepted count、draft token、target token 和输出 token 的
-限频日志。
+不支持的 Triton 实现。当前正式版本保留 target/draft token ID
+映射，但不再打印 accepted count、draft token、target token 和
+输出 token 的 tensor 调试信息。
 
 Rejection sampler 本身没有被证明是接受率陡降的根因。修复前它
 正确报告了错误 draft cache 路径产生的低接受率。
@@ -330,15 +330,15 @@ vllm_ascend/_310p/block_table.py
 context parallel 组合误入 async 路径。删除该门控会扩大当前未验证
 配置的错误风险。
 
-## 8. 持久诊断日志
+## 8. 调试日志备份
 
-新增：
+调试阶段曾新增：
 
 ```text
 vllm_ascend/spec_decode/dflash_debug.py
 ```
 
-日志覆盖以下关键边界：
+该调试版本覆盖以下关键边界：
 
 - target auxiliary hidden states。
 - Copy/Expand 的输入与输出。
@@ -348,12 +348,21 @@ vllm_ascend/spec_decode/dflash_debug.py
 - draft logits、draft/target vocab ID 映射。
 - rejection sampler 的 accepted count 和最终 token。
 
-日志不是每步全量打印，而是每个对象/日志点打印前 4 次，之后仅打印
+调试日志不是每步全量打印，而是每个对象/日志点打印前 4 次，之后仅打印
 2 的幂次调用；tensor 只取有界样本并记录 shape、dtype、stride、
 有限值数量、范围、均值和头部值。
 
-注意：日志取样会触发 NPU 到 CPU 的同步，因此适合当前“正确性优先”
-阶段；正式性能评测时需要考虑该开销。
+日志取样会触发 NPU 到 CPU 的同步。正式分支已删除日志辅助模块、
+tensor 采样和所有调用点；含日志版本保存在：
+
+```text
+/home/qzh/vllm-ascend-310p-dflash-debug
+/home/qzh/backups/vllm-ascend-310p-dflash-with-logs-20260725.bundle
+```
+
+后续定位问题时可在独立调试副本的
+`debug/310p-dflash-with-logs` 分支继续开发，再将纯功能改动同步到
+正式仓库，避免把同步日志带回发布分支。
 
 ## 9. 验证结果
 
@@ -414,14 +423,13 @@ vllm_ascend/_310p/block_table.py
 vllm_ascend/platform.py
 ```
 
-### Patch、采样和日志
+### Patch 和采样
 
 ```text
 vllm_ascend/patch/worker/patch_idex_310.py
 vllm_ascend/spec_decode/llm_base_proposer.py
 vllm_ascend/_310p/sample/rejection_sampler.py
 vllm_ascend/sample/rejection_sampler.py
-vllm_ascend/spec_decode/dflash_debug.py
 ```
 
 ## 11. 与初始分支的功能差异
@@ -430,15 +438,15 @@ vllm_ascend/spec_decode/dflash_debug.py
 | --- | --- | --- |
 | 310P DFlash/DSpark patch 接入 | 有 | 保留 |
 | AscendC Copy/Expand | 有 | 保留并在真实流程验证 |
-| 非因果 SplitFuse draft attention | 有 | 保留并加入边界日志 |
+| 非因果 SplitFuse draft attention | 有 | 保留，正式版不打印 tensor |
 | context KV 预计算 | 有 | 改为逐层物理 slot 写入 |
-| PyTorch rejection sampler | 有 | 保留并加入 accepted count 日志 |
+| PyTorch rejection sampler | 有 | 保留，正式版不打印 accepted count |
 | K=15 GDN verification | 不完整，窗口仅 8 | 窗口 16，K=15 正常 |
 | CausalConv FP16 staging | 存在覆盖风险 | 独立 staging，补齐同步 |
 | GDN state 提交 | 存在流水线竞态 | 补齐 V/S、MTE3 同步 |
 | async accepted-count 修正 | CPU 乐观元数据可能漂移 | 单 rank 全程 NPU 修正 |
 | 混合 64/128 cache slot | 一套全局 slot | 按层构建和使用 slot |
-| 持久诊断日志 | 少量 | 覆盖完整 DFlash 边界 |
+| 调试诊断日志 | 少量 | 正式版移除，独立调试备份保留 |
 | Qwen3-VL draft 视觉算子草稿 | 初始分支包含 | 当前文本模型范围未移植 |
 
 最后一项属于范围差异：当前验证目标是 Qwen3.5-9B 文本 DFlash，
@@ -451,7 +459,7 @@ vllm_ascend/spec_decode/dflash_debug.py
 - 当前真实权重验证以 eager 模式、单机 310P 为主。
 - async DFlash 的单 rank 元数据路径已经实现，但 context parallel
   组合仍由平台层关闭。
-- 持久日志有同步开销，性能数据应同时记录是否启用/触发日志采样。
+- 正式版本不含 tensor 调试日志；性能测试不会再承担该同步开销。
 - 混合 KV cache 的修复基于真实 tensor shape，后续若 cache layout
   再变化，应继续以实际分配结果为准，不能回退到固定常量。
 - 后续回归测试至少应覆盖 K=9、K=15，concurrency=1、4，以及
