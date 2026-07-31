@@ -53,6 +53,34 @@ class TestAttentionMaskBuilder310(TestBase):
         attn_mask = AttentionMaskBuilder310.get_non_causal_splitfuse_mask(attn_metadata, torch.device("cpu"))
         self.assertEqual(attn_mask.shape, (1, self.max_seqlen // 16, 16, 16))
 
+    def test_uniform_query_positions_stay_on_device(self):
+        attn_metadata = MagicMock()
+        attn_metadata.max_query_len = 3
+        attn_metadata.num_actual_tokens = 6
+        attn_metadata.seq_lens = torch.tensor([10, 8])
+
+        causal_positions = AttentionMaskBuilder310._get_uniform_query_positions(
+            attn_metadata,
+            torch.device("cpu"),
+            causal=True,
+        )
+        non_causal_positions = (
+            AttentionMaskBuilder310._get_uniform_query_positions(
+                attn_metadata,
+                torch.device("cpu"),
+                causal=False,
+            )
+        )
+
+        torch.testing.assert_close(
+            causal_positions,
+            torch.tensor([7, 8, 9, 5, 6, 7]),
+        )
+        torch.testing.assert_close(
+            non_causal_positions,
+            torch.tensor([9, 9, 9, 7, 7, 7]),
+        )
+
     def test_get_compressed_non_causal_splitfuse_mask_310(self):
         from vllm_ascend._310p.attention.attention_mask import COMPRESSED_MASK_SEQ_LEN
 

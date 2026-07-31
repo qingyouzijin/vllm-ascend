@@ -91,6 +91,39 @@ def test_num_computed_tokens_snapshot_isolated_from_deferred_correction() -> Non
     )
 
 
+def test_dflash_graph_capture_uses_piecewise_mode() -> None:
+    runner = object.__new__(NPUModelRunner310)
+    runner.speculative_config = SimpleNamespace(method="dflash")
+    runner.compilation_config = SimpleNamespace(
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        cudagraph_capture_sizes=list(range(1, 257, 8)),
+        max_cudagraph_capture_size=256,
+    )
+
+    with patch(
+        "vllm_ascend._310p.model_runner_310p.NPUModelRunner."
+        "_check_and_update_cudagraph_mode"
+    ) as parent_check:
+        runner._check_and_update_cudagraph_mode([], [])
+
+    assert (
+        runner.compilation_config.cudagraph_mode
+        == CUDAGraphMode.PIECEWISE
+    )
+    assert runner.compilation_config.cudagraph_capture_sizes == [
+        1,
+        2,
+        4,
+        8,
+        16,
+        32,
+        64,
+        128,
+        256,
+    ]
+    parent_check.assert_called_once_with([], [])
+
+
 def test_model_forward_updates_mtp_full_graph_params_before_replay() -> None:
     runner = object.__new__(NPUModelRunner310)
     runner.uses_mrope = False

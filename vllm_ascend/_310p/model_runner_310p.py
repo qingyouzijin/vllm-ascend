@@ -61,6 +61,17 @@ from vllm_ascend.worker.utils import copy_snapshot_to_gpu
 
 _NGRAM_GRAPH_UNIFORM_DECODE_QUERY_LEN = 1
 _ATTENTION_BLOCK_SIZE_LIMIT = 128 * 128
+_DFLASH_PIECEWISE_CAPTURE_SIZES = (
+    1,
+    2,
+    4,
+    8,
+    16,
+    32,
+    64,
+    128,
+    256,
+)
 
 
 def _snapshot_num_computed_tokens_to_device(
@@ -169,7 +180,12 @@ class NPUModelRunner310(NPUModelRunner):
             force_eager = True
 
         # Spec decoding graph replay is only valid for uniform spec-decode batches (q_len = 1 + K).
-        if self.speculative_config is not None and (
+        piecewise_spec_decode = (
+            self.speculative_config is not None
+            and self.compilation_config.cudagraph_mode
+            == CUDAGraphMode.PIECEWISE
+        )
+        if self.speculative_config is not None and not piecewise_spec_decode and (
             self.attn_state != AscendAttentionState.SpecDecoding
             or max_num_scheduled_tokens != self.uniform_decode_query_len
             or num_tokens != max_num_scheduled_tokens * num_reqs
@@ -814,6 +830,39 @@ class NPUModelRunner310(NPUModelRunner):
         attention_backends,
         kv_cache_groups,
     ) -> None:
+        if (
+            self.speculative_config is not None
+            and self.speculative_config.method == "dflash"
+            and self.compilation_config.cudagraph_mode
+            != CUDAGraphMode.NONE
+        ):
+            self.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
+            safe_capture_sizes = [
+                size
+                for size in _DFLASH_PIECEWISE_CAPTURE_SIZES
+                if size <= self.compilation_config.max_cudagraph_capture_size
+            ]
+            if (
+                len(self.compilation_config.cudagraph_capture_sizes)
+                > len(safe_capture_sizes)
+            ):
+                self.compilation_config.cudagraph_capture_sizes = safe_capture_sizes
+            logger.info_once(
+                "310P DFlash uses PIECEWISE graph compilation because FULL "
+                "ACL Graph is not accuracy-safe."
+            )
+        elif (
+            self.speculative_config is not None
+            and self.compilation_config.cudagraph_mode.mixed_mode()
+            != CUDAGraphMode.NONE
+        ):
+            self.compilation_config.cudagraph_mode = (
+                CUDAGraphMode.FULL_DECODE_ONLY
+            )
+            logger.info_once(
+                "310P speculative decoding uses FULL_DECODE_ONLY because "
+                "mixed batches run eagerly."
+            )
         # 910B does not need this branch because runner/dispatcher query_len are
         # naturally consistent there. 310P ngram needs temporary alignment.
         with self.temporary_modify_uniform_decode_query_len():
